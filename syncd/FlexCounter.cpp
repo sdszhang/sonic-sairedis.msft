@@ -1016,6 +1016,13 @@ public:
             const auto &attrIds = kv.second->counter_ids;
 
             std::vector<sai_attribute_t> attrs(attrIds.size());
+
+            if (attrIds.size() == 0)
+            {
+                SWSS_LOG_ERROR("Failed to get attr of %s vid:0x% rid:0x%x",
+                        sai_serialize_object_type(Base::m_objectType).c_str(), vid, rid);
+                continue;
+            }
             for (size_t i = 0; i < attrIds.size(); i++)
             {
                 attrs[i].id = attrIds[i];
