@@ -19,6 +19,9 @@
 #include <gtest/gtest.h>
 #include <memory>
 #include <cmath>
+#include <atomic>
+#include <chrono>
+#include <thread>
 
 using namespace saimeta;
 using namespace sairedis;
@@ -97,6 +100,120 @@ TEST_F(TestPortPhyAttr, DeserializePortAttr)
     input = "SAI_PORT_ATTR_RX_SNR";
     sai_deserialize_port_attr(input, attr_out);
     EXPECT_EQ(attr_out, SAI_PORT_ATTR_RX_SNR);
+}
+
+TEST_F(TestPortPhyAttr, CollectDataRecoversWhenLaneCountsIncrease)
+{
+    std::atomic<bool> expanded{false};
+    std::atomic<unsigned int> overflows{0};
+    sai->mock_get = [&](sai_object_type_t, sai_object_id_t, uint32_t count,
+                       sai_attribute_t *attrs) -> sai_status_t {
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            auto& attr = attrs[i];
+            bool snr = attr.id == SAI_PORT_ATTR_RX_SNR;
+            auto capacity = snr ? attr.value.portsnrlist.count : attr.value.portlanelatchstatuslist.count;
+            bool allocated = snr ? attr.value.portsnrlist.list != nullptr :
+                                   attr.value.portlanelatchstatuslist.list != nullptr;
+            if (!allocated || capacity < 8)
+            {
+                uint32_t required = allocated || expanded.load() ? 8 : 2;
+                if (snr)
+                    attr.value.portsnrlist.count = required;
+                else
+                    attr.value.portlanelatchstatuslist.count = required;
+                if (allocated)
+                {
+                    expanded = true;
+                    ++overflows;
+                }
+                return SAI_STATUS_BUFFER_OVERFLOW;
+            }
+            for (uint32_t lane = 0; lane < 8; ++lane)
+            {
+                if (snr)
+                {
+                    attr.value.portsnrlist.list[lane].lane = lane;
+                    attr.value.portsnrlist.list[lane].snr = 256;
+                }
+                else
+                {
+                    attr.value.portlanelatchstatuslist.list[lane].lane = lane;
+                    attr.value.portlanelatchstatuslist.list[lane].value.current_status = true;
+                    attr.value.portlanelatchstatuslist.list[lane].value.changed = false;
+                }
+            }
+        }
+        return SAI_STATUS_SUCCESS;
+    };
+
+    swss::DBConnector db("COUNTERS_DB", 0);
+    swss::Table table(&db, PORT_PHY_ATTR_TABLE);
+    const auto key = toOid(testPortOid);
+    table.del(key);
+
+    test_syncd::mockVidManagerObjectTypeQuery(SAI_OBJECT_TYPE_PORT);
+    flexCounter->addCounter(testPortOid, testPortRid, {{PORT_PHY_ATTR_ID_LIST,
+        "SAI_PORT_ATTR_RX_SIGNAL_DETECT,SAI_PORT_ATTR_FEC_ALIGNMENT_LOCK,SAI_PORT_ATTR_RX_SNR"}});
+    flexCounter->addCounterPlugin({{POLL_INTERVAL_FIELD, "100"}, {FLEX_COUNTER_STATUS_FIELD, "enable"}});
+
+    bool collected = false;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    do
+    {
+        std::string signal, fec, snr;
+        collected = table.hget(key, "phy_rx_signal_detect", signal) &&
+                    table.hget(key, "pcs_fec_lane_alignment_lock", fec) &&
+                    table.hget(key, "rx_snr", snr) &&
+                    signal.find("\"7\":") != std::string::npos &&
+                    fec.find("\"7\":") != std::string::npos &&
+                    snr.find("\"7\":") != std::string::npos;
+        if (collected)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    } while (std::chrono::steady_clock::now() < deadline);
+
+    flexCounter.reset();
+    EXPECT_TRUE(collected);
+    EXPECT_EQ(overflows.load(), 1u);
+}
+
+TEST_F(TestPortPhyAttr, CollectDataBoundsRetriesWhenLaneCountsKeepIncreasing)
+{
+    std::atomic<uint32_t> required{1};
+    std::atomic<unsigned int> polls{0};
+    sai->mock_get = [&](sai_object_type_t, sai_object_id_t, uint32_t,
+                       sai_attribute_t *attrs) -> sai_status_t {
+        if (attrs[0].value.portsnrlist.list == nullptr)
+        {
+            attrs[0].value.portsnrlist.count = required.load();
+        }
+        else
+        {
+            attrs[0].value.portsnrlist.count = ++required;
+            ++polls;
+        }
+        return SAI_STATUS_BUFFER_OVERFLOW;
+    };
+
+    swss::DBConnector db("COUNTERS_DB", 0);
+    swss::Table table(&db, PORT_PHY_ATTR_TABLE);
+    const auto key = toOid(testPortOid);
+    table.del(key);
+
+    test_syncd::mockVidManagerObjectTypeQuery(SAI_OBJECT_TYPE_PORT);
+    flexCounter->addCounter(testPortOid, testPortRid,
+            {{PORT_PHY_ATTR_ID_LIST, "SAI_PORT_ATTR_RX_SNR"}});
+    flexCounter->addCounterPlugin({{POLL_INTERVAL_FIELD, "1000"}, {FLEX_COUNTER_STATUS_FIELD, "enable"}});
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (polls.load() == 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    flexCounter.reset();
+    EXPECT_EQ(polls.load(), 2u);
+    std::string value;
+    EXPECT_FALSE(table.hget(key, "rx_snr", value));
 }
 
 /**

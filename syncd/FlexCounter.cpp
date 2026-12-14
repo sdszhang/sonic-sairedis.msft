@@ -2605,29 +2605,41 @@ public:
                            attrIds.size(), vid, rid);
 
             bool attrDataInitialized = true;
-            for (size_t i = 0; i < attrIds.size(); i++)
+            sai_status_t status = SAI_STATUS_FAILURE;
+            for (unsigned int attempt = 0; attempt < 2; ++attempt)
             {
-                attrs[i].id = attrIds[i];
-                if (!initAttrData(rid, &attrs[i], &attrData))
+                for (size_t i = 0; i < attrIds.size(); i++)
                 {
-                    SWSS_LOG_WARN("PORT_PHY_ATTR: Failed to initialize attribute %d for RID:0x%" PRIx64 ", skipping object",
-                                  attrIds[i], rid);
-                    attrDataInitialized = false;
-                    break;
+                    attrs[i].id = attrIds[i];
+                    if (!initAttrData(rid, &attrs[i], &attrData))
+                    {
+                        SWSS_LOG_WARN("PORT_PHY_ATTR: Failed to initialize attribute %d for RID:0x%" PRIx64 ", skipping object",
+                                      attrIds[i], rid);
+                        attrDataInitialized = false;
+                        break;
+                    }
                 }
+
+                if (!attrDataInitialized)
+                    break;
+
+                status = Base::m_vendorSai->get(
+                        Base::m_objectType,
+                        rid,
+                        static_cast<uint32_t>(attrIds.size()),
+                        attrs.data());
+
+                if (status != SAI_STATUS_BUFFER_OVERFLOW || attempt == 1)
+                    break;
+
+                // Lane counts can change after registration; refresh all list capacities before retrying.
+                updatePortLaneCountMap(kv.second);
             }
 
             if (!attrDataInitialized)
             {
                 continue;
             }
-
-            // Collect attributes from SAI
-            sai_status_t status = Base::m_vendorSai->get(
-                    Base::m_objectType,
-                    rid,
-                    static_cast<uint32_t>(attrIds.size()),
-                    attrs.data());
 
             if (status != SAI_STATUS_SUCCESS)
             {
