@@ -1,4 +1,5 @@
 #include "Syncd.h"
+#include "DisabledRedisClient.h"
 #include "RedisClient.h"
 #include "sai_serialize.h"
 #include "RequestShutdown.h"
@@ -17,6 +18,7 @@
 #include "SelectableChannel.h"
 #include "swss/dbconnector.h"
 #include "swss/redisreply.h"
+#include "swss/table.h"
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
@@ -274,6 +276,12 @@ public:
     MOCK_METHOD(void, eraseRidAndVid, (sai_object_id_t rid, sai_object_id_t vid));
 };
 
+class MockDisabledRedisClient : public DisabledRedisClient
+{
+public:
+    MOCK_METHOD(sai_object_id_t, getRidForVid, (sai_object_id_t vid), (override));
+};
+
 class SyncdTest : public ::testing::Test
 {
 protected:
@@ -296,6 +304,83 @@ protected:
     std::shared_ptr<CommandLineOptions> m_opt;
     std::shared_ptr<Syncd> m_syncd;
 };
+
+TEST_F(SyncdTest, FlexCounterRemoveDoesNotRequireVidToRidTranslation)
+{
+    auto client = std::make_shared<MockDisabledRedisClient>();
+    EXPECT_CALL(*client, getRidForVid(testing::_)).Times(0);
+
+    m_syncd->m_translator = std::make_shared<VirtualOidTranslator>(
+            client,
+            nullptr,
+            m_sai);
+
+    swss::DBConnector db("FLEX_COUNTER_DB", 0);
+    swss::ConsumerTable consumer(&db, FLEX_COUNTER_TABLE);
+    swss::ProducerTable producer(&db, FLEX_COUNTER_TABLE);
+    producer.del("PORT_PHY_SERDES_ATTR:oid:0x57000000000001");
+
+    EXPECT_NO_THROW(m_syncd->processFlexCounterEvent(consumer));
+}
+
+TEST_F(SyncdTest, FlexCounterRemoveFromAsicChannelDoesNotRequireVidToRidTranslation)
+{
+    auto client = std::make_shared<MockDisabledRedisClient>();
+    EXPECT_CALL(*client, getRidForVid(testing::_)).Times(0);
+
+    m_syncd->m_translator = std::make_shared<VirtualOidTranslator>(
+            client,
+            nullptr,
+            m_sai);
+
+    auto channel = std::make_shared<MockSelectableChannel>();
+    m_syncd->m_selectableChannel = channel;
+    m_syncd->m_enableSyncMode = true;
+
+    EXPECT_CALL(*channel, set(
+                sai_serialize_status(SAI_STATUS_SUCCESS),
+                testing::IsEmpty(),
+                REDIS_ASIC_STATE_COMMAND_GETRESPONSE))
+        .Times(1);
+
+    const std::string key = "PORT_PHY_SERDES_ATTR:oid:0x57000000000001";
+    const std::vector<swss::FieldValueTuple> values = {{"TEST_FIELD", "TEST_VALUE"}};
+    swss::DBConnector db("FLEX_COUNTER_DB", 0);
+    swss::Table table(&db, FLEX_COUNTER_TABLE);
+    table.set(key, values);
+
+    EXPECT_CALL(*channel, empty()).WillOnce(testing::Return(true));
+    EXPECT_CALL(*channel, pop(testing::_, testing::_))
+        .WillOnce(testing::Invoke([&key](swss::KeyOpFieldsValuesTuple& kco, bool) {
+            kfvKey(kco) = key;
+            kfvOp(kco) = REDIS_FLEX_COUNTER_COMMAND_STOP_POLL;
+        }));
+
+    EXPECT_NO_THROW(m_syncd->processEvent(*channel));
+
+    std::string value;
+    EXPECT_FALSE(table.hget(key, "TEST_FIELD", value));
+}
+
+TEST_F(SyncdTest, FlexCounterSetStillRequiresVidToRidTranslation)
+{
+    auto client = std::make_shared<MockDisabledRedisClient>();
+    EXPECT_CALL(*client, getRidForVid(testing::_))
+        .WillOnce(testing::Return(SAI_NULL_OBJECT_ID));
+
+    m_syncd->m_translator = std::make_shared<VirtualOidTranslator>(
+            client,
+            nullptr,
+            m_sai);
+
+    swss::DBConnector db("FLEX_COUNTER_DB", 0);
+    swss::ConsumerTable consumer(&db, FLEX_COUNTER_TABLE);
+    swss::ProducerTable producer(&db, FLEX_COUNTER_TABLE);
+    producer.set("PORT_PHY_SERDES_ATTR:oid:0x57000000000001",
+            {{"TEST_FIELD", "TEST_VALUE"}});
+
+    EXPECT_NO_THROW(m_syncd->processFlexCounterEvent(consumer));
+}
 
 TEST_F(SyncdTest, processNotifySyncd)
 {
